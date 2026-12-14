@@ -7,6 +7,9 @@ Cron: 0 8 * * *  (每天早上8点执行)
 
 环境变量:
   HUAZHU_COOKIE: 华住会Cookie，多账号用 & 或换行分隔
+  HUAZHU_DEVICE_TOKEN: 设备指纹凭证 (V2.0 新增, 签到必需)，多账号用 & 或换行分隔
+                       从抓包中 /game/sign_in?date=xxx&deviceToken=v2%3A... 这一段复制
+                       缺少此项时签到必被风控拦截，返回 businessCode=9002
   HUAZHU_RANDOM_DELAY: 启动随机延迟的最大分钟数，默认30 (随机等1~30分钟再签到，防风控; 设0关闭)
   HUAZHU_RETRY_COUNT: 被限制(429)时的自动重试次数，默认2 (设0关闭)
   HUAZHU_RETRY_DELAY_MIN: 每次重试的间隔分钟数，默认15
@@ -21,6 +24,14 @@ Cron: 0 8 * * *  (每天早上8点执行)
   2. 打开微信 -> 华住会小程序 -> 会员 -> 签到
   3. 抓取 appgw.huazhu.com 域名请求中的 Cookie
   4. 关键字段: userToken=xxx (必须包含)
+
+获取 deviceToken 方法 (V2.0 新增, 签到必需):
+  1. 同上抓包, 在小程序里点一次「签到」
+  2. 找到 GET appgw.huazhu.com/game/sign_in?date=...&deviceToken=v2%3A...
+  3. 把 deviceToken= 后面那一整串(从 v2%3A 开始到结尾)复制出来
+  4. 粘贴到 HUAZHU_DEVICE_TOKEN 环境变量 / GitHub Secret
+  ⚠️ 不加这个参数, 签到会被风控拦截并返回 businessCode=9002
+     ("很抱歉，当前账号存在风险，暂时无法参与此活动")
 """
 
 import os
@@ -32,7 +43,7 @@ import logging
 from datetime import datetime
 from urllib.parse import quote
 
-__version__ = "1.1.0"
+__version__ = "2.0"
 
 try:
     import requests
@@ -172,8 +183,10 @@ def send_notify(title, content):
 class HuazhuCheckin:
     """华住会自动签到"""
 
-    def __init__(self, cookie):
+    def __init__(self, cookie, device_token=""):
         self.cookie = cookie.strip()
+        # V2.0: 设备指纹凭证, 缺失时签到必被风控拦截 (9002)
+        self.device_token = (device_token or "").strip()
         self.session = requests.Session()
         self.session.headers.update(DEFAULT_HEADERS)
         self.session.headers["Cookie"] = self.cookie
@@ -228,8 +241,11 @@ class HuazhuCheckin:
             if biz_code == "1000":
                 content = data.get("content", {})
                 if isinstance(content, dict):
-                    # 使用华住API实际字段名
-                    signed_days = content.get("continueDays", content.get("signedDays", content.get("totalSignDays", "?")))
+                    # 使用华住API实际字段名 (V2.0: 实测字段为 againSignInDays)
+                    signed_days = content.get(
+                        "againSignInDays",
+                        content.get("continueDays", content.get("signedDays", content.get("totalSignDays", "?")))
+                    )
                     is_signed = content.get("signToday", False)
                     today_point = content.get("point", "?")
                     member_point = content.get("memberPoint", "?")
@@ -260,12 +276,37 @@ class HuazhuCheckin:
         except ValueError:
             retry_delay_min = 15
 
+        # V2.0: 没有 deviceToken 时先给出明确预警, 否则只会得到无信息的 9002
+        if not self.device_token:
+            log_and_notify(
+                "⚠️ 未配置 HUAZHU_DEVICE_TOKEN —— 签到请求缺少设备指纹, "
+                "服务端会以 businessCode=9002「账号存在风险」拒绝"
+            )
+            log_and_notify(
+                "   获取方式: 抓包 -> 华住会小程序点一次签到 -> "
+                "找 GET /game/sign_in?date=...&deviceToken=v2%3A..."
+            )
+
         for attempt in range(max_retries + 1):
             try:
                 timestamp = int(time.time())
-                params = {"date": str(timestamp)}
 
-                resp = self._request("GET", SIGN_IN_URL, params=params)
+                # V2.0: 真实签到请求必须带 deviceToken, 否则被风控拦截(9002)
+                # 兼容两种填法:
+                #   - 填 URL 编码形式 (以 v2%3A 开头)  -> 直接拼进 query, 避免二次编码
+                #   - 填解码形式     (以 v2: 开头)     -> 交给 requests 自动编码
+                if self.device_token:
+                    if "%" in self.device_token:
+                        query = "date={}&deviceToken={}".format(
+                            timestamp, self.device_token
+                        )
+                        resp = self._request("GET", SIGN_IN_URL + "?" + query)
+                    else:
+                        params = {"date": str(timestamp), "deviceToken": self.device_token}
+                        resp = self._request("GET", SIGN_IN_URL, params=params)
+                else:
+                    params = {"date": str(timestamp)}
+                    resp = self._request("GET", SIGN_IN_URL, params=params)
                 data = resp.json()
 
                 biz_code = str(data.get("businessCode", ""))
@@ -297,7 +338,10 @@ class HuazhuCheckin:
                     if isinstance(content, dict) and content:
                         # 使用华住API实际字段名
                         points_earned = content.get("point", content.get("addPoints", "?"))
-                        signed_days = content.get("continueDays", content.get("signedDays", content.get("totalSignDays", "?")))
+                        signed_days = content.get(
+                            "againSignInDays",
+                            content.get("continueDays", content.get("signedDays", content.get("totalSignDays", "?")))
+                        )
                         member_point = content.get("memberPoint", "")
                         msg_parts = [f"✅ 签到成功! 获得 {points_earned} 积分 | 已签到{signed_days}天"]
                         if member_point:
@@ -309,6 +353,17 @@ class HuazhuCheckin:
                 elif "已签" in str(msg) or "already" in str(msg).lower() or "signed" in str(msg).lower():
                     log_and_notify(f"📌 今日已签到，无需重复签到")
                     return True
+                elif biz_code == "9002" or "风险" in str(msg):
+                    # V2.0: 9002 是风控拦截, 不是普通业务失败, 必须给出可执行的下一步
+                    log_and_notify(f"🚫 签到被风控拦截: businessCode={biz_code}, msg={msg}")
+                    if not self.device_token:
+                        log_and_notify("   → 根因: 缺少 HUAZHU_DEVICE_TOKEN 设备指纹参数")
+                        log_and_notify("   → 抓包取 deviceToken 后填入环境变量 / GitHub Secret")
+                    else:
+                        log_and_notify("   → 已带 deviceToken 仍被拦, 说明该 deviceToken 已过期")
+                        log_and_notify("   → 或与本次请求的设备指纹不匹配, 需重新抓包更新")
+                    log_and_notify(f"   完整响应: {json.dumps(data, ensure_ascii=False)[:300]}")
+                    return False
                 else:
                     log_and_notify(f"❌ 签到失败: businessCode={biz_code}, msg={msg}, des={response_des}")
                     log_and_notify(f"   完整响应: {json.dumps(data, ensure_ascii=False)[:300]}")
@@ -369,7 +424,7 @@ def main():
     global notify_messages
     notify_messages = []
 
-    log_and_notify("🏨 华住会自动签到程序启动")
+    log_and_notify(f"🏨 华住会自动签到程序启动 (v{__version__})")
     log_and_notify(f"⏰ 当前时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
 
     # V1.1.0: 启动随机延迟, 避开固定时间签到 (防风控)
@@ -387,9 +442,34 @@ def main():
         sys.exit(1)
 
     # 支持多账号，用 & 或换行分隔
-    cookies = [c.strip() for c in cookie_str.replace("&", "\n").split("\n") if c.strip()]
+    # V2.0 修复: 完整 Cookie 本身含 & (如 _gc_s_cs0_d0_sec0_part0=logs=1&id=...),
+    # 旧逻辑无条件按 & 拆分, 会把单个账号的完整 Cookie 误拆成多个"账号"。
+    # 现在改为: 有换行按换行; 单行则仅在出现多个 userToken= 时才按 & 拆。
+    raw_cookie = cookie_str.strip()
+    if "\n" in raw_cookie:
+        cookies = [c.strip() for c in raw_cookie.split("\n") if c.strip()]
+    elif raw_cookie.count("userToken=") > 1:
+        cookies = [c.strip() for c in raw_cookie.split("&") if c.strip()]
+    else:
+        cookies = [raw_cookie] if raw_cookie else []
 
-    log_and_notify(f"📊 共检测到 {len(cookies)} 个账号\n")
+    # V2.0: deviceToken 与账号按顺序一一对应, 同样支持 & 或换行分隔
+    # deviceToken 字符集为 base64 / URL 编码, 不含 &, 因此按 & 拆分是安全的
+    device_token_str = os.environ.get("HUAZHU_DEVICE_TOKEN", "").strip()
+    device_tokens = [
+        t.strip()
+        for t in device_token_str.replace("&", "\n").split("\n")
+        if t.strip()
+    ]
+
+    log_and_notify(f"📊 共检测到 {len(cookies)} 个账号")
+    if not device_tokens:
+        log_and_notify("⚠️ 未配置 HUAZHU_DEVICE_TOKEN: 签到请求缺少设备指纹, "
+                       "必将被风控拦截 (businessCode=9002)")
+    elif len(device_tokens) < len(cookies):
+        log_and_notify(f"⚠️ deviceToken 只有 {len(device_tokens)} 个, 少于账号数 {len(cookies)}; "
+                       f"多出的账号会被风控拦截")
+    log_and_notify("")
 
     success_count = 0
     fail_count = 0
@@ -404,7 +484,9 @@ def main():
             continue
 
         try:
-            checkin = HuazhuCheckin(cookie)
+            # V2.0: 按账号序号取对应的 deviceToken
+            device_token = device_tokens[idx - 1] if idx - 1 < len(device_tokens) else ""
+            checkin = HuazhuCheckin(cookie, device_token)
             result = checkin.run()
             if result:
                 success_count += 1
